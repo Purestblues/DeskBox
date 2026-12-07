@@ -268,21 +268,33 @@ public partial class DeskBoxWindow : Window
             _storageWatcher = new FileSystemWatcher(_config.MappedFolderPath)
             {
                 IncludeSubdirectories = false,
-                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite,
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.Attributes | NotifyFilters.LastWrite,
                 EnableRaisingEvents = true
             };
-            FileSystemEventHandler onChanged = (_, _) => Dispatcher.BeginInvoke(() =>
+            FileSystemEventHandler onChanged = (_, e) => Dispatcher.BeginInvoke(() =>
             {
+                if (e.ChangeType == WatcherChangeTypes.Changed)
+                {
+                    if (!ShellService.IsIconRefreshableExtension(e.FullPath))
+                        return;
+                    _shellService.InvalidateIcon(e.FullPath);
+                }
+                else if (!string.IsNullOrWhiteSpace(e.FullPath))
+                {
+                    _shellService.InvalidateIcon(e.FullPath);
+                }
                 _watcherDebounceTimer.Stop();
                 _watcherDebounceTimer.Start();
             });
-            RenamedEventHandler onRenamed = (_, _) => Dispatcher.BeginInvoke(() =>
+            RenamedEventHandler onRenamed = (_, e) => Dispatcher.BeginInvoke(() =>
             {
+                _shellService.InvalidateIcon(e.OldFullPath);
                 _watcherDebounceTimer.Stop();
                 _watcherDebounceTimer.Start();
             });
             _storageWatcher.Created += onChanged;
             _storageWatcher.Deleted += onChanged;
+            _storageWatcher.Changed += onChanged;
             _storageWatcher.Renamed += onRenamed;
         }
         catch
@@ -1773,7 +1785,11 @@ public partial class DeskBoxWindow : Window
         {
             _manager.IconFilterService.RestoreHiddenAttributeForPaths(_manager.Config, realDesktopOrMappedFiles);
             var hwnd = new WindowInteropHelper(this).Handle;
-            ShellService.DeleteItems(realDesktopOrMappedFiles, permanent, hwnd);
+            if (ShellService.DeleteItems(realDesktopOrMappedFiles, permanent, hwnd))
+            {
+                _manager.MarkPathsRecentlyDeleted(realDesktopOrMappedFiles);
+                _manager.SchedulePostShellActionRefreshes();
+            }
             CleanupMissingItems();
         }
 
@@ -2708,7 +2724,11 @@ public partial class DeskBoxWindow : Window
 
         _manager.IconFilterService.RestoreHiddenAttributeForPaths(_manager.Config, validPaths);
         var hwnd = new WindowInteropHelper(this).Handle;
-        ShellService.DeleteItems(validPaths, permanent: false, hwnd);
+        if (ShellService.DeleteItems(validPaths, permanent: false, hwnd))
+        {
+            _manager.MarkPathsRecentlyDeleted(validPaths);
+            _manager.SchedulePostShellActionRefreshes();
+        }
         RemoveGonePathsFromBoxesAndRefresh(validPaths);
     }
 

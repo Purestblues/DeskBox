@@ -1084,4 +1084,226 @@ public sealed class TopologyAndConfigTests
 
         Assert.Null(ShellService.CreateBitmapSourceFromBgraPixels(allZeroAlpha, 2, 1));
     }
+
+    [Fact]
+    public void ConfigService_RoundTripsDesktopIconPositionsCaseInsensitively()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "DeskBoxCaseTest_" + Guid.NewGuid().ToString("N"));
+        var svc = new ConfigService(tempDir);
+
+        try
+        {
+            var cfg = new AppConfig
+            {
+                Boxes = [new BoxConfig { Id = "b1", Title = "Box" }],
+                DesktopIconPositions = new Dictionary<string, DesktopIconGridPosition>(StringComparer.OrdinalIgnoreCase)
+                {
+                    [@"C:\Users\Test\Desktop\Report.pdf\"] = new() { MonitorId = "MON1", Col = 3, Row = 2 }
+                }
+            };
+
+            svc.SaveImmediate(cfg);
+            var loaded = svc.LoadOrCreateDefault();
+
+            Assert.True(loaded.DesktopIconPositions.TryGetValue(@"c:\users\test\desktop\report.pdf", out var pos));
+            Assert.NotNull(pos);
+            Assert.Equal("MON1", pos!.MonitorId);
+            Assert.Equal(3, pos.Col);
+            Assert.Equal(2, pos.Row);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void DesktopGridLayoutService_TemporaryMonitorLossOrShrink_DoesNotOverwriteSavedPositions()
+    {
+        var fullPrimary = DesktopGridLayoutService.ComputeMetrics(1920, 1040);
+        var fullSecondary = DesktopGridLayoutService.ComputeMetrics(1920, 1040);
+        var dualGrids = new List<(string, bool, DesktopGridLayoutService.GridMetrics)>
+        {
+            ("MON1", true, fullPrimary),
+            ("MON2", false, fullSecondary)
+        };
+
+        var saved = new Dictionary<string, DesktopIconGridPosition>(StringComparer.OrdinalIgnoreCase)
+        {
+            [@"C:\Desktop\OnPrimaryFarRight.txt"] = new() { MonitorId = "MON1", Col = 18, Row = 7 },
+            [@"C:\Desktop\OnSecondary.txt"] = new() { MonitorId = "MON2", Col = 4, Row = 5 }
+        };
+
+        // 1. 副屏短暂断开且主屏分辨率临时缩小（如全屏游戏/远程桌面）
+        var shrunkPrimary = DesktopGridLayoutService.ComputeMetrics(1024, 600);
+        var singleShrunk = new List<(string, bool, DesktopGridLayoutService.GridMetrics)>
+        {
+            ("MON1", true, shrunkPrimary)
+        };
+
+        var items = new[]
+        {
+            @"C:\Desktop\OnPrimaryFarRight.txt",
+            @"C:\Desktop\OnSecondary.txt",
+            @"C:\Desktop\BrandNew.txt"
+        };
+
+        var tempResolved = DesktopGridLayoutService.ResolveAllPositions(
+            items,
+            saved,
+            singleShrunk,
+            out var newlyAssigned,
+            out var adjusted);
+
+        Assert.True(adjusted);
+        // 只有 BrandNew.txt 是新项，已保存的 MON1 越界项与 MON2 断屏项不得污染 newlyAssigned
+        Assert.Single(newlyAssigned);
+        Assert.True(newlyAssigned.ContainsKey(@"C:\Desktop\BrandNew.txt"));
+        Assert.False(newlyAssigned.ContainsKey(@"C:\Desktop\OnPrimaryFarRight.txt"));
+        Assert.False(newlyAssigned.ContainsKey(@"C:\Desktop\OnSecondary.txt"));
+
+        // 临时渲染位置已合法收拢到当前主屏可见网格
+        Assert.Equal("MON1", tempResolved[@"C:\Desktop\OnSecondary.txt"].MonitorId);
+        Assert.True(tempResolved[@"C:\Desktop\OnPrimaryFarRight.txt"].Col < shrunkPrimary.Columns);
+
+        // 模拟 BoxManager 只把 newlyAssigned 写回 saved
+        foreach (var kv in newlyAssigned)
+            saved[kv.Key] = kv.Value;
+
+        // 2. 副屏与原分辨率恢复后，所有原有图标精确回到原格位
+        var restored = DesktopGridLayoutService.ResolveAllPositions(
+            items,
+            saved,
+            dualGrids,
+            out var newlyRestored,
+            out var adjustedRestored);
+
+        Assert.Empty(newlyRestored);
+        Assert.False(adjustedRestored);
+        Assert.Equal(("MON1", 18, 7), (restored[@"C:\Desktop\OnPrimaryFarRight.txt"].MonitorId, restored[@"C:\Desktop\OnPrimaryFarRight.txt"].Col, restored[@"C:\Desktop\OnPrimaryFarRight.txt"].Row));
+        Assert.Equal(("MON2", 4, 5), (restored[@"C:\Desktop\OnSecondary.txt"].MonitorId, restored[@"C:\Desktop\OnSecondary.txt"].Col, restored[@"C:\Desktop\OnSecondary.txt"].Row));
+    }
+
+    [Fact]
+    public void BoxStorageService_EnumerateUnorganizedDesktopEntries_ExcludesDeletedFiles()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "DeskBoxDeletedSyncTest_" + Guid.NewGuid().ToString("N"));
+        var fakeUserDesktop = Path.Combine(tempRoot, "UserDesktop");
+        var fakePublicDesktop = Path.Combine(tempRoot, "PublicDesktop");
+        Directory.CreateDirectory(fakeUserDesktop);
+        Directory.CreateDirectory(fakePublicDesktop);
+
+        var keepFile = Path.Combine(fakeUserDesktop, "Keep.txt");
+        var deleteFile = Path.Combine(fakeUserDesktop, "DeleteMe.txt");
+        File.WriteAllText(keepFile, "keep");
+        File.WriteAllText(deleteFile, "gone");
+
+        try
+        {
+            var svc = new BoxStorageService(Path.Combine(tempRoot, "Storage"), fakeUserDesktop, fakePublicDesktop);
+            var cfg = new AppConfig();
+
+            var before = svc.EnumerateUnorganizedDesktopEntries(cfg);
+            Assert.Equal(2, before.Count);
+
+            File.Delete(deleteFile);
+
+            var after = svc.EnumerateUnorganizedDesktopEntries(cfg);
+            Assert.Single(after);
+            Assert.Equal(keepFile, after[0].Path);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void ShellService_ResolveDirectoryOpenTarget_RecognizesFoldersAndFolderShortcutsOnly()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "DeskBoxDirTargetTest_" + Guid.NewGuid().ToString("N"));
+        var folder = Path.Combine(tempRoot, "MyFolder");
+        var file = Path.Combine(tempRoot, "Doc.txt");
+        var folderShortcut = Path.Combine(tempRoot, "MyFolder.lnk");
+        var folderShortcutWithArgs = Path.Combine(tempRoot, "MyFolderArgs.lnk");
+        var fileShortcut = Path.Combine(tempRoot, "Doc.lnk");
+
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(file, "doc");
+        CreateTestShortcut(folderShortcut, folder, tempRoot);
+        CreateTestShortcut(folderShortcutWithArgs, folder, tempRoot, "--custom");
+        CreateTestShortcut(fileShortcut, file, tempRoot);
+
+        try
+        {
+            Assert.Equal(folder, ShellService.ResolveDirectoryOpenTarget(folder + Path.DirectorySeparatorChar), StringComparer.OrdinalIgnoreCase);
+            Assert.Equal(folder, ShellService.ResolveDirectoryOpenTarget(folderShortcut), StringComparer.OrdinalIgnoreCase);
+            Assert.Null(ShellService.ResolveDirectoryOpenTarget(folderShortcutWithArgs));
+            Assert.Null(ShellService.ResolveDirectoryOpenTarget(file));
+            Assert.Null(ShellService.ResolveDirectoryOpenTarget(fileShortcut));
+            Assert.Null(ShellService.ResolveDirectoryOpenTarget("shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"));
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void ShellService_IsIconRefreshableExtension_MatchesIconBearingFilesOnly()
+    {
+        Assert.True(ShellService.IsIconRefreshableExtension(@"C:\Desktop\App.lnk"));
+        Assert.True(ShellService.IsIconRefreshableExtension(@"C:\Desktop\Site.URL"));
+        Assert.True(ShellService.IsIconRefreshableExtension(@"C:\Desktop\Tool.exe"));
+        Assert.True(ShellService.IsIconRefreshableExtension(@"C:\Desktop\Fav.ico"));
+        Assert.False(ShellService.IsIconRefreshableExtension(@"C:\Desktop\Notes.txt"));
+        Assert.False(ShellService.IsIconRefreshableExtension(@"C:\Desktop\MyFolder"));
+        Assert.False(ShellService.IsIconRefreshableExtension("shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"));
+    }
+
+    [Fact]
+    public void ShellService_InvalidateIcon_RemovesOnlyTargetPathAcrossSizesAndDetectsTimestampChange()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "DeskBoxIconCacheTest_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        var notepadExe = Path.Combine(Environment.SystemDirectory, "notepad.exe");
+        var lnkPath = Path.Combine(tempRoot, "Shortcut.lnk");
+        var otherFile = Path.Combine(tempRoot, "Other.txt");
+
+        CreateTestShortcut(lnkPath, notepadExe, Environment.SystemDirectory);
+        File.WriteAllText(otherFile, "hello");
+
+        try
+        {
+            var svc = new ShellService();
+            var icon32 = svc.GetIcon(lnkPath, 32);
+            var icon64 = svc.GetIcon(lnkPath, 64);
+            var otherIcon = svc.GetIcon(otherFile, 64);
+
+            Assert.NotNull(icon32);
+            Assert.NotNull(icon64);
+            Assert.NotNull(otherIcon);
+            Assert.Equal(3, svc.CachedIconCount);
+
+            // 命中缓存应返回同一冻结实例
+            Assert.Same(icon64, svc.GetIcon(lnkPath, 64));
+
+            // 模拟快捷方式文件被外部工具改写图标（修改时间变更），GetIcon 应自动失效旧缓存并重新提取
+            var nextTime = File.GetLastWriteTimeUtc(lnkPath).AddSeconds(5);
+            File.SetLastWriteTimeUtc(lnkPath, nextTime);
+            var refreshed64 = svc.GetIcon(lnkPath, 64);
+            Assert.NotNull(refreshed64);
+            Assert.NotSame(icon64, refreshed64);
+
+            // 按路径精准失效（大小写不敏感、带尾随斜杠也兼容），仅移除目标路径的 2 个尺寸条目，保留 otherFile
+            Assert.True(svc.InvalidateIcon(lnkPath.ToUpperInvariant()));
+            Assert.Equal(1, svc.CachedIconCount);
+            Assert.Same(otherIcon, svc.GetIcon(otherFile, 64));
+            Assert.False(svc.InvalidateIcon(lnkPath));
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
 }

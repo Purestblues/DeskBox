@@ -35,11 +35,13 @@ public sealed class BoxManager : IDisposable
     private readonly DispatcherTimer _idleTrimTimer;
     private readonly DispatcherTimer _desktopSyncDebounce;
     private readonly List<FileSystemWatcher> _desktopWatchers = new();
+    private readonly Dictionary<string, DateTime> _recentlyDeletedPaths = new(StringComparer.OrdinalIgnoreCase);
 
     private TrayIconService? _trayService;
     private MenuItem? _trayToggleTidyItem;
     private HotkeyHostWindow? _hotkeyHost;
     private DesktopInteractionHook? _mouseHook;
+    private NativeIconRestoreGuard? _restoreGuard;
     private SettingsWindow? _settingsWindow;
     private BoxAppearanceWindow? _appearanceWindow;
     private GuideOverlayWindow? _guideOverlay;
@@ -188,6 +190,7 @@ public sealed class BoxManager : IDisposable
             {
                 HostService.SetNativeDesktopIconsVisible(false);
                 _nativeIconsHiddenByUs = true;
+                EnsureRestoreGuardRunning();
             }
 
             if (!Config.Tidy.HideNativeDesktopIcons)
@@ -228,6 +231,15 @@ public sealed class BoxManager : IDisposable
         }
 
         ScheduleIdleMemoryTrim(delayMs: 1800);
+    }
+
+    private void EnsureRestoreGuardRunning()
+    {
+        if (_isSandbox || _isDisposed)
+            return;
+
+        _restoreGuard ??= new NativeIconRestoreGuard();
+        _restoreGuard.Start();
     }
 
     private void ScheduleIdleMemoryTrim(int delayMs = 5000)
@@ -813,38 +825,160 @@ public sealed class BoxManager : IDisposable
 
     private void SetupDesktopWatchers()
     {
+        foreach (var existing in _desktopWatchers)
+            existing.Dispose();
+        _desktopWatchers.Clear();
+
         foreach (var dir in new[] { StorageService.UserDesktopDirectory, StorageService.PublicDesktopDirectory })
         {
-            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
-                continue;
+            AddDesktopWatcher(dir);
+        }
+    }
 
-            try
+    private void AddDesktopWatcher(string dir)
+    {
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+            return;
+
+        try
+        {
+            var watcher = new FileSystemWatcher(dir)
             {
-                var watcher = new FileSystemWatcher(dir)
-                {
-                    IncludeSubdirectories = false,
-                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName,
-                    EnableRaisingEvents = true
-                };
-                FileSystemEventHandler onFsChanged = (_, _) => _dispatcher.BeginInvoke(() =>
-                {
-                    _desktopSyncDebounce.Stop();
-                    _desktopSyncDebounce.Start();
-                });
-                RenamedEventHandler onFsRenamed = (_, e) => _dispatcher.BeginInvoke(() =>
-                {
-                    HandleDesktopFileRenamed(e.OldFullPath, e.FullPath);
-                    _desktopSyncDebounce.Stop();
-                    _desktopSyncDebounce.Start();
-                });
-                watcher.Created += onFsChanged;
-                watcher.Deleted += onFsChanged;
-                watcher.Renamed += onFsRenamed;
-                _desktopWatchers.Add(watcher);
-            }
-            catch
+                IncludeSubdirectories = false,
+                InternalBufferSize = 32768,
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.Attributes | NotifyFilters.LastWrite,
+                EnableRaisingEvents = true
+            };
+            FileSystemEventHandler onFsChanged = (_, e) => _dispatcher.BeginInvoke(() =>
             {
+                if (e.ChangeType == WatcherChangeTypes.Created && !string.IsNullOrWhiteSpace(e.FullPath))
+                {
+                    var norm = ShellService.TryNormalizePhysicalPath(e.FullPath) ?? e.FullPath;
+                    _recentlyDeletedPaths.Remove(norm);
+                    ShellService.InvalidateIcon(norm);
+                }
+                else if (e.ChangeType == WatcherChangeTypes.Deleted && !string.IsNullOrWhiteSpace(e.FullPath))
+                {
+                    ShellService.InvalidateIcon(e.FullPath);
+                }
+                else if (e.ChangeType == WatcherChangeTypes.Changed)
+                {
+                    if (!ShouldRefreshDesktopOnChanged(e.FullPath))
+                        return;
+
+                    if (!string.IsNullOrWhiteSpace(e.FullPath))
+                        ShellService.InvalidateIcon(e.FullPath);
+                }
+                _desktopSyncDebounce.Stop();
+                _desktopSyncDebounce.Start();
+            });
+            RenamedEventHandler onFsRenamed = (_, e) => _dispatcher.BeginInvoke(() =>
+            {
+                ShellService.InvalidateIcon(e.OldFullPath);
+                HandleDesktopFileRenamed(e.OldFullPath, e.FullPath);
+                _desktopSyncDebounce.Stop();
+                _desktopSyncDebounce.Start();
+            });
+            ErrorEventHandler onFsError = (_, _) => _dispatcher.BeginInvoke(() =>
+            {
+                if (_isDisposed)
+                    return;
+                // 缓冲区溢出或句柄异常时重建监听器并立即全量刷新
+                SetupDesktopWatchers();
+                OnDesktopFilesChanged();
+            });
+            watcher.Created += onFsChanged;
+            watcher.Deleted += onFsChanged;
+            watcher.Changed += onFsChanged;
+            watcher.Renamed += onFsRenamed;
+            watcher.Error += onFsError;
+            _desktopWatchers.Add(watcher);
+        }
+        catch
+        {
+        }
+    }
+
+    private bool ShouldRefreshDesktopOnChanged(string? fullPath)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath))
+            return false;
+
+        if (ShellService.IsIconRefreshableExtension(fullPath))
+            return true;
+
+        var norm = ShellService.TryNormalizePhysicalPath(fullPath) ?? fullPath;
+
+        // 对普通文件，仅在属性变更（隐藏/取消隐藏）或新出现在桌面时才触发重排刷新，避免持续写文件高频重绘
+        try
+        {
+            if (File.Exists(norm) || Directory.Exists(norm))
+            {
+                var attrs = File.GetAttributes(norm);
+                if ((attrs & (FileAttributes.Hidden | FileAttributes.System)) != 0)
+                    return true;
+
+                bool trackedInCanvas = Config.DesktopIconPositions.ContainsKey(norm);
+                bool trackedInBoxes = Config.Boxes.Any(b =>
+                    !b.IsUnorganizedBox &&
+                    string.IsNullOrWhiteSpace(b.MappedFolderPath) &&
+                    b.Items.Any(i => string.Equals(i.Path, norm, StringComparison.OrdinalIgnoreCase)));
+                if (!trackedInCanvas && !trackedInBoxes)
+                    return true;
             }
+        }
+        catch
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    public void MarkPathsRecentlyDeleted(IEnumerable<string> paths)
+    {
+        var expiry = DateTime.UtcNow.AddMilliseconds(1500);
+        foreach (var raw in paths)
+        {
+            var norm = ShellService.TryNormalizePhysicalPath(raw) ?? raw;
+            if (!string.IsNullOrWhiteSpace(norm))
+            {
+                _recentlyDeletedPaths[norm] = expiry;
+            }
+        }
+    }
+
+    public void SchedulePostShellActionRefreshes()
+    {
+        _ = RunPostShellRefreshBeatsAsync();
+    }
+
+    private async Task RunPostShellRefreshBeatsAsync()
+    {
+        foreach (var delay in new[] { 300, 750 })
+        {
+            await Task.Delay(delay).ConfigureAwait(false);
+            if (_isDisposed)
+                return;
+
+            await _dispatcher.InvokeAsync(() =>
+            {
+                if (!_isDisposed)
+                {
+                    OnDesktopFilesChanged();
+                }
+            });
+        }
+    }
+
+    private void PruneExpiredDeletedPaths(DateTime nowUtc)
+    {
+        if (_recentlyDeletedPaths.Count == 0)
+            return;
+
+        foreach (var key in _recentlyDeletedPaths.Where(kv => kv.Value <= nowUtc).Select(kv => kv.Key).ToList())
+        {
+            _recentlyDeletedPaths.Remove(key);
         }
     }
 
@@ -1032,7 +1166,14 @@ public sealed class BoxManager : IDisposable
         if (_isDisposed || _canvasWindows.Count == 0 || Config.Tidy.IsTidyPaused || Config.Tidy.BoxesHidden || Config.Tidy.HideNativeDesktopIcons)
             return;
 
-        var entries = StorageService.EnumerateUnorganizedDesktopEntries(Config);
+        var nowUtc = DateTime.UtcNow;
+        PruneExpiredDeletedPaths(nowUtc);
+
+        var rawEntries = StorageService.EnumerateUnorganizedDesktopEntries(Config);
+        var entries = _recentlyDeletedPaths.Count == 0
+            ? rawEntries
+            : rawEntries.Where(e => !_recentlyDeletedPaths.TryGetValue(e.Path, out var until) || until <= nowUtc).ToList();
+
         var monitorGrids = _canvasWindows
             .Select(c => (c.MonitorId, c.Monitor.IsPrimary, c.GetGridMetrics()))
             .ToList();
@@ -1041,12 +1182,17 @@ public sealed class BoxManager : IDisposable
             entries.Select(e => e.Path).ToList(),
             Config.DesktopIconPositions,
             monitorGrids,
-            out var positionsChanged);
+            out var newlyAssigned,
+            out _);
 
-        if (positionsChanged)
+        // 仅持久化首次出现的桌面项坐标；绝不用因断屏/分辨率临时变化产生的降级坐标覆盖用户原位置
+        if (newlyAssigned.Count > 0)
         {
-            foreach (var kv in resolved)
-                Config.DesktopIconPositions[kv.Key] = kv.Value;
+            foreach (var kv in newlyAssigned)
+            {
+                var normKey = ShellService.TryNormalizePhysicalPath(kv.Key) ?? kv.Key;
+                Config.DesktopIconPositions[normKey] = kv.Value;
+            }
             ConfigService.SaveDebounced(Config);
         }
 
@@ -1349,6 +1495,7 @@ public sealed class BoxManager : IDisposable
             if (!_isSandbox)
             {
                 HostService.SetNativeDesktopIconsVisible(false);
+                EnsureRestoreGuardRunning();
             }
         }
         else
@@ -1358,6 +1505,7 @@ public sealed class BoxManager : IDisposable
             {
                 HostService.SetNativeDesktopIconsVisible(false);
                 _nativeIconsHiddenByUs = true;
+                EnsureRestoreGuardRunning();
             }
 
             if (!Config.Tidy.HideNativeDesktopIcons)
@@ -1422,6 +1570,7 @@ public sealed class BoxManager : IDisposable
             }
             if (!_isSandbox)
             {
+                _restoreGuard?.StopCleanly();
                 HostService.SetNativeDesktopIconsVisible(true);
             }
         }
@@ -1435,6 +1584,7 @@ public sealed class BoxManager : IDisposable
             {
                 HostService.SetNativeDesktopIconsVisible(false);
                 _nativeIconsHiddenByUs = true;
+                EnsureRestoreGuardRunning();
             }
 
             if (!Config.Tidy.HideNativeDesktopIcons)
@@ -1691,6 +1841,7 @@ public sealed class BoxManager : IDisposable
         {
             w.RefreshItems();
         }
+        RefreshAllDesktopCanvases();
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
         GC.WaitForPendingFinalizers();
         using var proc = Process.GetCurrentProcess();
@@ -1791,8 +1942,15 @@ public sealed class BoxManager : IDisposable
 
         if (!_isSandbox && (_nativeIconsHiddenByUs || _pureDesktopNativeIconsHiddenByUs || !Config.Tidy.IsTidyPaused))
         {
+            _restoreGuard?.StopCleanly();
             HostService.SetNativeDesktopIconsVisible(true);
         }
+        else
+        {
+            _restoreGuard?.StopCleanly();
+        }
+        _restoreGuard?.Dispose();
+        _restoreGuard = null;
 
         RecordCurrentPlacementsAndSave(immediate: true, propagateSameMonitor: false);
         _appearanceWindow?.Close();

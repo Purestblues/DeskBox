@@ -15,9 +15,52 @@ namespace DeskBox.Services;
 public sealed class ShellService
 {
     private const int MaxCachedIcons = 160;
-    private readonly ConcurrentDictionary<string, ImageSource> _iconCache = new(StringComparer.OrdinalIgnoreCase);
+    private sealed record CachedIconEntry(ImageSource Icon, long LastWriteTicks);
+
+    private static readonly HashSet<string> IconRefreshableExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".lnk", ".url", ".ico", ".exe"
+    };
+
+    private readonly ConcurrentDictionary<string, CachedIconEntry> _iconCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<string> _cacheOrder = new();
     private readonly object _cacheLock = new();
+
+    public int CachedIconCount => _iconCache.Count;
+
+    public static bool IsIconRefreshableExtension(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || path.StartsWith("shell:::", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        try
+        {
+            var ext = Path.GetExtension(path.TrimEnd('\\', '/'));
+            return !string.IsNullOrEmpty(ext) && IconRefreshableExtensions.Contains(ext);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string BuildIconCacheKey(string normalizedOrRawPath, int pixelSize)
+        => $"{normalizedOrRawPath}|{pixelSize}";
+
+    private static long TryGetIconFileLastWriteTicks(string path)
+    {
+        if (!IsIconRefreshableExtension(path))
+            return 0;
+
+        try
+        {
+            return File.Exists(path) ? File.GetLastWriteTimeUtc(path).Ticks : 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
 
     public ImageSource? GetIcon(string path, int desiredPixelSize = 0)
     {
@@ -25,30 +68,79 @@ public sealed class ShellService
             return null;
 
         int pixelSize = desiredPixelSize <= 0 ? 64 : Math.Clamp(desiredPixelSize, 32, 128);
-        string cacheKey = $"{path}|{pixelSize}";
+        string keyPath = TryNormalizePhysicalPath(path) ?? path;
+        string cacheKey = BuildIconCacheKey(keyPath, pixelSize);
+        long currentTicks = TryGetIconFileLastWriteTicks(keyPath);
 
         if (_iconCache.TryGetValue(cacheKey, out var cached))
-            return cached;
+        {
+            if (currentTicks == 0 || cached.LastWriteTicks == currentTicks)
+                return cached.Icon;
+        }
 
         ImageSource? created = ExtractIconCore(path, pixelSize);
         if (created == null)
             return null;
 
         created.Freeze();
+        var entry = new CachedIconEntry(created, currentTicks);
         lock (_cacheLock)
         {
             if (!_iconCache.ContainsKey(cacheKey))
             {
-                if (_cacheOrder.Count >= MaxCachedIcons)
+                while (_cacheOrder.Count >= MaxCachedIcons)
                 {
                     var oldest = _cacheOrder.Dequeue();
                     _iconCache.TryRemove(oldest, out _);
                 }
-                _iconCache[cacheKey] = created;
                 _cacheOrder.Enqueue(cacheKey);
             }
+            _iconCache[cacheKey] = entry;
         }
         return created;
+    }
+
+    /// <summary>
+    /// 按路径精准失效图标缓存（覆盖该路径在所有缓存像素尺寸下的条目）。
+    /// </summary>
+    public bool InvalidateIcon(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return false;
+
+        string keyPath = TryNormalizePhysicalPath(path) ?? path;
+        string prefix = keyPath + "|";
+        bool removedAny = false;
+
+        lock (_cacheLock)
+        {
+            var matchedKeys = _iconCache.Keys
+                .Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            if (matchedKeys.Count == 0)
+                return false;
+
+            var matchedSet = new HashSet<string>(matchedKeys, StringComparer.OrdinalIgnoreCase);
+            foreach (var key in matchedKeys)
+            {
+                if (_iconCache.TryRemove(key, out _))
+                    removedAny = true;
+            }
+
+            if (removedAny && _cacheOrder.Count > 0)
+            {
+                int remaining = _cacheOrder.Count;
+                for (int i = 0; i < remaining; i++)
+                {
+                    var queued = _cacheOrder.Dequeue();
+                    if (!matchedSet.Contains(queued))
+                        _cacheOrder.Enqueue(queued);
+                }
+            }
+        }
+
+        return removedAny;
     }
 
     public void ClearIconCache()
@@ -259,6 +351,85 @@ public sealed class ShellService
         return BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, stride);
     }
 
+    public static string? ResolveDirectoryOpenTarget(string? path)
+    {
+        var normalized = TryNormalizePhysicalPath(path);
+        if (normalized == null)
+            return null;
+
+        if (Directory.Exists(normalized))
+            return normalized;
+
+        if (File.Exists(normalized) &&
+            string.Equals(Path.GetExtension(normalized), ".lnk", StringComparison.OrdinalIgnoreCase) &&
+            TryResolveShortcut(normalized, out var targetPath, out var arguments, out _) &&
+            string.IsNullOrWhiteSpace(arguments))
+        {
+            var resolved = TryNormalizePhysicalPath(targetPath);
+            if (resolved != null && Directory.Exists(resolved))
+                return resolved;
+        }
+
+        return null;
+    }
+
+    public static string GetDefaultDirectoryShellVerb()
+    {
+        try
+        {
+            using var hkcuShell = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Classes\Directory\shell", writable: false);
+            var verb = hkcuShell?.GetValue(null) as string;
+            if (!string.IsNullOrWhiteSpace(verb))
+                return verb.Trim();
+
+            using var hkcrShell = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey(@"Directory\shell", writable: false);
+            verb = hkcrShell?.GetValue(null) as string;
+            if (!string.IsNullOrWhiteSpace(verb))
+                return verb.Trim();
+        }
+        catch
+        {
+        }
+        return "open";
+    }
+
+    private static bool TryOpenDirectoryViaShell(string directoryPath)
+    {
+        var verb = GetDefaultDirectoryShellVerb();
+
+        try
+        {
+            var info = new NativeMethods.SHELLEXECUTEINFO
+            {
+                cbSize = Marshal.SizeOf<NativeMethods.SHELLEXECUTEINFO>(),
+                fMask = NativeMethods.SEE_MASK_CLASSNAME | NativeMethods.SEE_MASK_FLAG_NO_UI,
+                lpVerb = verb,
+                lpFile = directoryPath,
+                lpClass = "Directory",
+                nShow = NativeMethods.SW_SHOWNORMAL
+            };
+            if (NativeMethods.ShellExecuteExW(ref info))
+                return true;
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(directoryPath)
+            {
+                UseShellExecute = true,
+                Verb = verb
+            });
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public static void OpenItem(string path)
     {
         if (string.IsNullOrWhiteSpace(path))
@@ -269,6 +440,12 @@ public sealed class ShellService
             if (path.StartsWith("shell:::", StringComparison.OrdinalIgnoreCase))
             {
                 Process.Start(new ProcessStartInfo("explorer.exe", path) { UseShellExecute = true });
+                return;
+            }
+
+            var directoryTarget = ResolveDirectoryOpenTarget(path);
+            if (directoryTarget != null && TryOpenDirectoryViaShell(directoryTarget))
+            {
                 return;
             }
 

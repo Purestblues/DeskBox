@@ -569,7 +569,11 @@ public partial class DesktopCanvasWindow : Window
                     pt.X,
                     pt.Y,
                     onRemoveFromBox: () => _manager.CreateBoxWithItems([hitPath]),
-                    onRefreshAfterShellCommand: () => _manager.RefreshAllDesktopCanvases(),
+                    onRefreshAfterShellCommand: () =>
+                    {
+                        _manager.RefreshAllDesktopCanvases();
+                        _manager.SchedulePostShellActionRefreshes();
+                    },
                     customTopActionLabel: "新建格子并收纳此项",
                     onRename: () => Dispatcher.BeginInvoke(DispatcherPriority.Input, () => BeginInlineRename(hitPath)));
                 _manager.EnsureCanvasesAtBottom();
@@ -595,7 +599,11 @@ public partial class DesktopCanvasWindow : Window
                 ShowToast("已刷新桌面");
             },
             onTogglePureDesktop: () => _manager.ToggleAllBoxesVisibility(),
-            onAfterShellCommand: () => _manager.RefreshAllDesktopCanvases()))
+            onAfterShellCommand: () =>
+            {
+                _manager.RefreshAllDesktopCanvases();
+                _manager.SchedulePostShellActionRefreshes();
+            }))
         {
             ShowBlankDesktopContextMenu();
         }
@@ -657,6 +665,7 @@ public partial class DesktopCanvasWindow : Window
             if (created != null)
             {
                 PlacePathAtCanvasPoint(created, _lastContextMenuPoint);
+                _manager.SaveConfigDebounced();
                 _manager.RefreshAllDesktopCanvases();
                 ShowToast($"已新建文件夹「{Path.GetFileName(created)}」");
             }
@@ -670,6 +679,7 @@ public partial class DesktopCanvasWindow : Window
             if (created != null)
             {
                 PlacePathAtCanvasPoint(created, _lastContextMenuPoint);
+                _manager.SaveConfigDebounced();
                 _manager.RefreshAllDesktopCanvases();
                 ShowToast($"已新建「{Path.GetFileName(created)}」");
             }
@@ -993,20 +1003,24 @@ public partial class DesktopCanvasWindow : Window
         var hwnd = new WindowInteropHelper(this).Handle;
         if (ShellService.DeleteItems(targets, permanent, hwnd))
         {
+            _manager.MarkPathsRecentlyDeleted(targets);
             foreach (var t in targets)
             {
                 _selectedPaths.Remove(t);
-                _manager.Config.DesktopIconPositions.Remove(t);
+                var norm = ShellService.TryNormalizePhysicalPath(t) ?? t;
+                _manager.Config.DesktopIconPositions.Remove(norm);
             }
             _manager.SaveConfigDebounced();
             _manager.RefreshAllDesktopCanvases();
+            _manager.SchedulePostShellActionRefreshes();
         }
     }
 
     private void PlacePathAtCanvasPoint(string path, Point? canvasPoint)
     {
+        var normPath = ShellService.TryNormalizePhysicalPath(path) ?? path;
         var occupied = _visuals.Values
-            .Where(v => !string.Equals(v.Path, path, StringComparison.OrdinalIgnoreCase))
+            .Where(v => !string.Equals(v.Path, normPath, StringComparison.OrdinalIgnoreCase))
             .Select(v => (v.Col, v.Row))
             .ToHashSet();
 
@@ -1021,7 +1035,7 @@ public partial class DesktopCanvasWindow : Window
             cell = DesktopGridLayoutService.FindFirstFreeCellColumnMajor(_metrics, occupied);
         }
 
-        _manager.Config.DesktopIconPositions[path] = new DesktopIconGridPosition
+        _manager.Config.DesktopIconPositions[normPath] = new DesktopIconGridPosition
         {
             MonitorId = _monitor.MonitorId,
             Col = cell.col,
@@ -1082,9 +1096,10 @@ public partial class DesktopCanvasWindow : Window
 
             foreach (var p in boxPayload.ItemPaths)
             {
+                var norm = ShellService.TryNormalizePhysicalPath(p) ?? p;
                 var cell = DesktopGridLayoutService.FindNearestFreeCell(desired.Col, desired.Row, _metrics, occupied);
                 occupied.Add(cell);
-                _manager.Config.DesktopIconPositions[p] = new DesktopIconGridPosition
+                _manager.Config.DesktopIconPositions[norm] = new DesktopIconGridPosition
                 {
                     MonitorId = _monitor.MonitorId,
                     Col = cell.Col,
@@ -1117,9 +1132,10 @@ public partial class DesktopCanvasWindow : Window
             var desired = DesktopGridLayoutService.CanvasPointToCell(dropPt.X, dropPt.Y, _metrics);
             foreach (var p in canvasPayload.ItemPaths)
             {
+                var norm = ShellService.TryNormalizePhysicalPath(p) ?? p;
                 var cell = DesktopGridLayoutService.FindNearestFreeCell(desired.Col, desired.Row, _metrics, occupied);
                 occupied.Add(cell);
-                _manager.Config.DesktopIconPositions[p] = new DesktopIconGridPosition
+                _manager.Config.DesktopIconPositions[norm] = new DesktopIconGridPosition
                 {
                     MonitorId = _monitor.MonitorId,
                     Col = cell.Col,
@@ -1158,9 +1174,10 @@ public partial class DesktopCanvasWindow : Window
                 var desired = DesktopGridLayoutService.CanvasPointToCell(dropPt.X, dropPt.Y, _metrics);
                 foreach (var p in res.PastedPaths)
                 {
+                    var norm = ShellService.TryNormalizePhysicalPath(p) ?? p;
                     var cell = DesktopGridLayoutService.FindNearestFreeCell(desired.Col, desired.Row, _metrics, occupied);
                     occupied.Add(cell);
-                    _manager.Config.DesktopIconPositions[p] = new DesktopIconGridPosition
+                    _manager.Config.DesktopIconPositions[norm] = new DesktopIconGridPosition
                     {
                         MonitorId = _monitor.MonitorId,
                         Col = cell.Col,

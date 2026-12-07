@@ -112,7 +112,25 @@ public static class DesktopGridLayoutService
         IReadOnlyList<(string MonitorId, bool IsPrimary, GridMetrics Metrics)> monitorGrids,
         out bool changed)
     {
+        var resolved = ResolveAllPositions(itemPaths, savedPositions, monitorGrids, out var newlyAssigned, out var hasAnyAdjustment);
+        changed = newlyAssigned.Count > 0 || hasAnyAdjustment;
+        return resolved;
+    }
+
+    /// <summary>
+    /// 为当前所有未收纳桌面项解析有效的多屏网格坐标。
+    /// 仅将「从未保存过坐标的新项」写入 <paramref name="newlyAssigned"/>；
+    /// 已保存但因显示器短暂断开或分辨率临时缩小而被临时重排/裁剪的项，只在本次渲染中降级显示，不覆盖原保存坐标。
+    /// </summary>
+    public static Dictionary<string, DesktopIconGridPosition> ResolveAllPositions(
+        IReadOnlyList<string> itemPaths,
+        IReadOnlyDictionary<string, DesktopIconGridPosition> savedPositions,
+        IReadOnlyList<(string MonitorId, bool IsPrimary, GridMetrics Metrics)> monitorGrids,
+        out Dictionary<string, DesktopIconGridPosition> newlyAssigned,
+        out bool changed)
+    {
         changed = false;
+        newlyAssigned = new Dictionary<string, DesktopIconGridPosition>(StringComparer.OrdinalIgnoreCase);
         var resolved = new Dictionary<string, DesktopIconGridPosition>(StringComparer.OrdinalIgnoreCase);
         if (monitorGrids.Count == 0 || itemPaths.Count == 0)
             return resolved;
@@ -127,38 +145,51 @@ public static class DesktopGridLayoutService
             _ => new HashSet<(int Col, int Row)>(),
             StringComparer.OrdinalIgnoreCase);
 
-        var unassigned = new List<string>();
+        var unassigned = new List<(string Path, bool HadSavedPosition)>();
 
-        // 第一遍：先放置已有且显示器有效的坐标
+        // 第一遍：先放置已有且显示器有效的坐标（按路径排序保证冲突解决顺序确定）
         foreach (var path in itemPaths)
         {
-            if (savedPositions.TryGetValue(path, out var saved) &&
-                !string.IsNullOrWhiteSpace(saved.MonitorId) &&
-                gridMap.TryGetValue(saved.MonitorId, out var metrics))
+            if (savedPositions.TryGetValue(path, out var saved))
             {
-                var occupied = occupiedByMonitor[saved.MonitorId];
-                var (c, r) = FindNearestFreeCell(saved.Col, saved.Row, metrics, occupied);
-                occupied.Add((c, r));
-                resolved[path] = new DesktopIconGridPosition { MonitorId = saved.MonitorId, Col = c, Row = r };
-                if (c != saved.Col || r != saved.Row)
-                    changed = true;
+                if (!string.IsNullOrWhiteSpace(saved.MonitorId) &&
+                    gridMap.TryGetValue(saved.MonitorId, out var metrics))
+                {
+                    var occupied = occupiedByMonitor[saved.MonitorId];
+                    var (c, r) = FindNearestFreeCell(saved.Col, saved.Row, metrics, occupied);
+                    occupied.Add((c, r));
+                    resolved[path] = new DesktopIconGridPosition { MonitorId = saved.MonitorId, Col = c, Row = r };
+                    if (c != saved.Col || r != saved.Row)
+                        changed = true;
+                }
+                else
+                {
+                    // 原显示器当前未连接（如休眠/外接屏断开）：仅本次临时落位到主屏，保留原保存坐标
+                    unassigned.Add((path, HadSavedPosition: true));
+                }
             }
             else
             {
-                unassigned.Add(path);
+                unassigned.Add((path, HadSavedPosition: false));
             }
         }
 
-        // 第二遍：把新增项或断开屏幕上的项依次落位到主屏首个空闲网格
+        // 第二遍：把新增项或断开屏幕上的项按确定顺序依次落位到主屏首个空闲网格
         if (unassigned.Count > 0)
         {
             changed = true;
+            unassigned.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Path, b.Path));
             var primaryOccupied = occupiedByMonitor[primary.MonitorId];
-            foreach (var path in unassigned)
+            foreach (var (path, hadSavedPosition) in unassigned)
             {
                 var (c, r) = FindFirstFreeCellColumnMajor(primary.Metrics, primaryOccupied);
                 primaryOccupied.Add((c, r));
-                resolved[path] = new DesktopIconGridPosition { MonitorId = primary.MonitorId, Col = c, Row = r };
+                var pos = new DesktopIconGridPosition { MonitorId = primary.MonitorId, Col = c, Row = r };
+                resolved[path] = pos;
+                if (!hadSavedPosition)
+                {
+                    newlyAssigned[path] = pos;
+                }
             }
         }
 

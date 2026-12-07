@@ -172,6 +172,8 @@ public sealed class BoxStorageService
                 }
                 catch
                 {
+                    // 文件可能正处于 DELETE_PENDING 或刚被删除，跳过以免出现幽灵图标
+                    continue;
                 }
 
                 string normalized;
@@ -183,6 +185,9 @@ public sealed class BoxStorageService
                 {
                     continue;
                 }
+
+                if (!File.Exists(normalized) && !Directory.Exists(normalized))
+                    continue;
 
                 if (organizedPaths.Contains(normalized) || !seenPaths.Add(normalized))
                     continue;

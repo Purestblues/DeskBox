@@ -56,12 +56,72 @@ public sealed class ConfigService
             if (!File.Exists(path))
                 return null;
             var json = File.ReadAllText(path);
-            return JsonSerializer.Deserialize<AppConfig>(json, JsonOptions);
+            var loaded = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions);
+            if (loaded != null)
+            {
+                NormalizeLoadedConfig(loaded);
+            }
+            return loaded;
         }
         catch
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// System.Text.Json 反序列化后字典与集合默认使用区分大小写的比较器，
+    /// 此处重建为 OrdinalIgnoreCase 并归一化物理路径键，防止大小写差异导致图标位置丢失或重复。
+    /// </summary>
+    public static void NormalizeLoadedConfig(AppConfig config)
+    {
+        var normalizedGridPositions = new Dictionary<string, DesktopIconGridPosition>(StringComparer.OrdinalIgnoreCase);
+        if (config.DesktopIconPositions != null)
+        {
+            foreach (var kv in config.DesktopIconPositions)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key) || kv.Value == null)
+                    continue;
+                var key = ShellService.TryNormalizePhysicalPath(kv.Key) ?? kv.Key;
+                normalizedGridPositions[key] = kv.Value;
+            }
+        }
+        config.DesktopIconPositions = normalizedGridPositions;
+
+        var normalizedSavedPositions = new Dictionary<string, DesktopIconPoint>(StringComparer.OrdinalIgnoreCase);
+        if (config.SavedDesktopIconPositions != null)
+        {
+            foreach (var kv in config.SavedDesktopIconPositions)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key))
+                    continue;
+                var key = ShellService.TryNormalizePhysicalPath(kv.Key) ?? kv.Key;
+                normalizedSavedPositions[key] = kv.Value;
+            }
+        }
+        config.SavedDesktopIconPositions = normalizedSavedPositions;
+
+        var normalizedHiddenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (config.HiddenDesktopPaths != null)
+        {
+            foreach (var p in config.HiddenDesktopPaths)
+            {
+                if (!string.IsNullOrWhiteSpace(p))
+                    normalizedHiddenPaths.Add(ShellService.TryNormalizePhysicalPath(p) ?? p);
+            }
+        }
+        config.HiddenDesktopPaths = normalizedHiddenPaths;
+
+        var normalizedHiddenGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (config.HiddenSystemDesktopGuids != null)
+        {
+            foreach (var g in config.HiddenSystemDesktopGuids)
+            {
+                if (!string.IsNullOrWhiteSpace(g))
+                    normalizedHiddenGuids.Add(g);
+            }
+        }
+        config.HiddenSystemDesktopGuids = normalizedHiddenGuids;
     }
 
     public void SaveDebounced(AppConfig config, int delayMs = 400)
